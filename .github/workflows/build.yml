@@ -1,0 +1,116 @@
+# Manual CapCraft build: Actions tab > Build CapCraft > Run workflow.
+# Builds a debug-signed arm64 APK and uploads it as the run artifact.
+# Based on the upstream release.yml dry-run path, without release secrets.
+# Audit fix (2026-12-14): the two build-time native downloads that upstream
+# does not verify (sherpa-onnx 1.13.7 archive, FFmpeg 8.1 tarball) are
+# SHA-256 pinned below. The pin step patches the checked-out scripts in the
+# runner only and fails closed if upstream changes the scripts or versions:
+# a hash mismatch or a missing patch point stops the build before anything
+# is extracted or compiled. Re-audit and update the pins on a version bump.
+# ONNX Runtime needs no pin here: ort-sys already verifies its own download.
+name: Build CapCraft
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  GGML_NATIVE: "OFF"
+  NDK_VERSION: 29.0.14206865
+
+jobs:
+  apk:
+    name: APK
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Pin native download hashes (audit fix)
+        run: |
+          python3 - <<'PY'
+          import pathlib, sys
+          checks = [
+              ("src/scripts/sherpa-mobile.sh",
+               '    tar -xjf "$out/sherpa-onnx-android.tar.bz2" -C "$out"',
+               '    echo "7208b26f5109777d1c3c22a45f04665419d6f3ea81f6811a2dfd5ff2d7622e6e  $out/sherpa-onnx-android.tar.bz2" | sha256sum -c -\n'
+               '    tar -xjf "$out/sherpa-onnx-android.tar.bz2" -C "$out"'),
+              ("src/scripts/ffmpeg-mobile.sh",
+               '  tar -xf "$work/ffmpeg-$version.tar.xz" -C "$work"',
+               '  echo "b072aed6871998cce9b36e7774033105ca29e33632be5b6347f3206898e0756a  $work/ffmpeg-$version.tar.xz" | sha256sum -c -\n'
+               '  tar -xf "$work/ffmpeg-$version.tar.xz" -C "$work"'),
+          ]
+          for path, old, new in checks:
+              p = pathlib.Path(path)
+              s = p.read_text()
+              if s.count(old) != 1:
+                  sys.exit(f"pin point not found exactly once in {path}; upstream script changed, re-audit before building")
+              p.write_text(s.replace(old, new))
+          print("native download hash pins inserted")
+          PY
+          bash -n src/scripts/sherpa-mobile.sh src/scripts/ffmpeg-mobile.sh
+          grep -n sha256sum src/scripts/sherpa-mobile.sh src/scripts/ffmpeg-mobile.sh
+
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: System libraries
+        run: sudo apt-get update && sudo apt-get install -y cmake libclang-dev
+
+      - name: Install Rust
+        working-directory: src
+        run: |
+          rustup toolchain install
+          rustup target add aarch64-linux-android
+
+      - name: Install cargo-ndk and the Android NDK
+        run: |
+          cargo install cargo-ndk --version 4.1.2 --locked
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$NDK_VERSION" >/dev/null
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >>"$GITHUB_ENV"
+
+      - name: FFmpeg for Android (cached)
+        id: ffmpeg
+        uses: actions/cache/restore@v5
+        with:
+          path: src/vendor/ffmpeg/aarch64-linux-android
+          key: ffmpeg-aarch64-linux-android-${{ env.NDK_VERSION }}-${{ hashFiles('src/scripts/ffmpeg-mobile.sh') }}
+      - name: FFmpeg for Android
+        if: steps.ffmpeg.outputs.cache-hit != 'true'
+        run: src/scripts/ffmpeg-mobile.sh aarch64-linux-android
+      - name: FFmpeg for Android (save)
+        if: steps.ffmpeg.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: src/vendor/ffmpeg/aarch64-linux-android
+          key: ${{ steps.ffmpeg.outputs.cache-primary-key }}
+
+      - name: sherpa-onnx for Android
+        run: src/scripts/sherpa-mobile.sh aarch64-linux-android
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src
+          key: manual-android
+
+      - name: Build
+        run: |
+          cd src
+          eval "$(scripts/mobile-env.sh aarch64-linux-android)"
+          cd crates/capcraft-android/android
+          ./gradlew assembleRelease "-Pcapcraft.abis=arm64-v8a" --no-daemon
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          cp app/build/outputs/apk/release/app-release.apk "$GITHUB_WORKSPACE/dist/capcraft-android.apk"
+
+      - name: Publish APK to Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          tag="build-$(date +%Y%m%d-%H%M%S)"
+          gh release create "$tag" dist/capcraft-android.apk --title "CapCraft $tag" --notes "Manual build from audited fork. Debug-signed arm64 APK, direct download."
